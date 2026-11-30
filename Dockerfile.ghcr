@@ -1,0 +1,8 @@
+# linux/amd64 GHCR image. Protocol binaries, packages, env, and entrypoint
+# stay those of the pinned official image. Only the Go supervisor is replaced.
+# The pinned digest is a multi-arch index; --platform selects its linux/amd64 child
+# (manifest sha256:3e7bf7a2a7ccfdbf2ee5f91b18cdf4b5736e01e652da44faaf25308a994d9e00).
+FROM --platform=linux/amd64 jonssonyan/trojan-panel-core@sha256:df1cbe6f2cac70bef9824b58a389dbe9fc38ea4009e4e7a5fb15973f7102913d
+
+# Official path: WORKDIR /tpdata/trojan-panel-core/, file name trojan-panel-core.
+COPY build/trojan-panel-core-linux-amd64 /tpdata/trojan-panel-core/trojan-panel-core

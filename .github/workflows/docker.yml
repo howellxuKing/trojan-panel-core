@@ -1,0 +1,84 @@
+name: release-build-check
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish checked public release images'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.20.14'
+
+      - name: Test core supervisor
+        run: go test ./core/process/ ./util/ ./app/xray/
+
+      - name: Build trojan-panel-core (linux/amd64)
+        run: |
+          mkdir -p build
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o build/trojan-panel-core-linux-amd64 -trimpath -ldflags "-s -w" .
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: ${{ inputs.publish_release }}
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        id: image
+        with:
+          context: .
+          file: Dockerfile.ghcr
+          platforms: linux/amd64
+          push: ${{ inputs.publish_release }}
+          tags: |
+            ghcr.io/howellxuking/trojan-panel-core:sha-${{ github.sha }}
+            ghcr.io/howellxuking/trojan-panel-core:latest
+          labels: org.opencontainers.image.source=https://github.com/howellxuKing/trojan-panel-core
+
+      # A package on a personal account is private until its owner changes
+      # visibility. GITHUB_TOKEN cannot do that. The first publish_release run
+      # pushes the image, then this anonymous pull fails until the package is
+      # public. Package settings: Change visibility -> Public, then re-run.
+      - name: Verify public anonymous image pull
+        if: ${{ inputs.publish_release }}
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: DOCKER_CONFIG="$(mktemp -d)" docker pull "ghcr.io/howellxuking/trojan-panel-core@$IMAGE_DIGEST"
+
+      - name: Record immutable image
+        if: ${{ inputs.publish_release }}
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          IMAGE_COMMIT: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          repository = "ghcr.io/howellxuking/trojan-panel-core"
+          Path("image-release.json").write_text(json.dumps({"repository": repository, "commit": os.environ["IMAGE_COMMIT"], "digest": os.environ["IMAGE_DIGEST"], "image": repository + "@" + os.environ["IMAGE_DIGEST"], "platform": "linux/amd64"}, indent=2))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.publish_release }}
+        with:
+          name: image-release
+          path: image-release.json
+          retention-days: 30
