@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/sirupsen/logrus"
 	"os"
+	"sync"
+
+	"github.com/sirupsen/logrus"
 	"trojan-panel-core/core"
 	"trojan-panel-core/core/process"
 	"trojan-panel-core/model/bo"
@@ -14,66 +16,131 @@ import (
 	"trojan-panel-core/util"
 )
 
+var xrayMu sync.Mutex
+
 func InitXrayApp() error {
-	apiPorts, err := util.GetConfigApiPorts(constant.XrayPath)
+	if err := os.MkdirAll(xrayConfigDir, 0755); err != nil {
+		logrus.Errorf("create xray config folder err: %v", err)
+		return err
+	}
+	ports, err := publishSharedConfig(xrayConfigDir, nil)
 	if err != nil {
 		return err
 	}
-	xrayProcess := process.NewXrayProcess()
-	for _, apiPort := range apiPorts {
-		if err = xrayProcess.StartXray(apiPort); err != nil {
-			return err
-		}
+	if err = activate(ports); err != nil {
+		// Node files stay on disk. Keep trying so a transient exit during boot
+		// does not leave every inbound down.
+		logrus.Errorf("xray initial start failed, supervisor will keep trying: %v", err)
+		process.KeepSharedXrayAlive()
+		return err
 	}
 	return nil
 }
 
 func StartXray(xrayConfigDto dto.XrayConfigDto) error {
-	var err error
-	if err = initXray(xrayConfigDto); err != nil {
+	xrayMu.Lock()
+	defer xrayMu.Unlock()
+	if err := initXray(xrayConfigDto); err != nil {
 		return err
 	}
-	if err = process.NewXrayProcess().StartXray(xrayConfigDto.ApiPort); err != nil {
-		return err
+	if err := reloadFromDisk(); err != nil {
+		logrus.Errorf("xray reload after adding apiPort %d failed: %v", xrayConfigDto.ApiPort, err)
+		if rmErr := removeNodeFiles(xrayConfigDir, xrayConfigDto.ApiPort); rmErr != nil {
+			logrus.Errorf("xray rollback remove config apiPort %d err: %v", xrayConfigDto.ApiPort, rmErr)
+		}
+		if rbErr := reloadFromDisk(); rbErr != nil {
+			logrus.Errorf("xray rollback reload err: %v", rbErr)
+		}
+		return errors.New(constant.XrayStartError)
 	}
 	return nil
 }
 
 func StopXray(apiPort uint, removeFile bool) error {
-	if err := process.NewXrayProcess().Stop(apiPort, removeFile); err != nil {
-		logrus.Errorf("xray stop err: %v", err)
+	xrayMu.Lock()
+	defer xrayMu.Unlock()
+	if !removeFile {
+		if err := reloadFromDisk(); err != nil {
+			logrus.Errorf("xray reload err: %v", err)
+			return err
+		}
+		return nil
+	}
+	ports, err := publishSharedConfig(xrayConfigDir, map[uint]struct{}{apiPort: {}})
+	if err != nil {
+		return err
+	}
+	if err = activate(ports); err != nil {
+		logrus.Errorf("xray reload after removing apiPort %d failed: %v", apiPort, err)
+		if rbErr := reloadFromDisk(); rbErr != nil {
+			logrus.Errorf("xray restore after failed remove err: %v", rbErr)
+		}
+		return err
+	}
+	if err = removeNodeFiles(xrayConfigDir, apiPort); err != nil {
 		return err
 	}
 	return nil
 }
 
+// RestartXray reloads the one shared Xray process. apiPort is kept so existing
+// callers stay source-compatible; every Xray inbound restarts together.
 func RestartXray(apiPort uint) error {
-	if err := StopXray(apiPort, false); err != nil {
+	xrayMu.Lock()
+	defer xrayMu.Unlock()
+	if err := reloadFromDisk(); err != nil {
+		logrus.Errorf("xray restart apiPort %d err: %v", apiPort, err)
 		return err
 	}
-	if err := StartXray(dto.XrayConfigDto{
-		ApiPort: apiPort,
-	}); err != nil {
+	return nil
+}
+
+func reloadFromDisk() error {
+	ports, err := publishSharedConfig(xrayConfigDir, nil)
+	if err != nil {
+		return err
+	}
+	return activate(ports)
+}
+
+func activate(ports []uint) error {
+	if len(ports) == 0 {
+		return process.StopSharedXray()
+	}
+	logrus.Infof("xray shared process reload inbounds: %d", len(ports))
+	if err := process.ReloadSharedXray(sharedConfigPath(xrayConfigDir), ports); err != nil {
+		logrus.Errorf("xray shared process reload err: %v", err)
 		return err
 	}
 	return nil
 }
 
 func initXray(xrayConfigDto dto.XrayConfigDto) error {
-	// initialization configuration file name format: config-[apiPort]-[protocol].json
-	xrayConfigFilePath := fmt.Sprintf("%s/config-%d-%s.json", constant.XrayPath, xrayConfigDto.ApiPort, xrayConfigDto.Protocol)
-	file, err := os.OpenFile(xrayConfigFilePath, os.O_WRONLY|os.O_TRUNC|os.O_CREATE, 0666)
+	content, err := renderNodeConfig(xrayConfigDto)
 	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(xrayConfigDir, 0755); err != nil {
+		logrus.Errorf("create xray config folder err: %v", err)
+		return err
+	}
+	// config-[apiPort]-[protocol].json is the durable per-node record.
+	// The shared process config is rebuilt from these files.
+	xrayConfigFilePath := fmt.Sprintf("%s/config-%d-%s.json", xrayConfigDir, xrayConfigDto.ApiPort, xrayConfigDto.Protocol)
+	tmp := xrayConfigFilePath + ".tmp"
+	if err = os.WriteFile(tmp, content, 0644); err != nil {
 		logrus.Errorf("create xray file %s err: %v", xrayConfigFilePath, err)
 		return err
 	}
-	defer func() {
-		if file != nil {
-			file.Close()
-		}
-	}()
+	if err = os.Rename(tmp, xrayConfigFilePath); err != nil {
+		logrus.Errorf("create xray file %s err: %v", xrayConfigFilePath, err)
+		return err
+	}
+	return nil
+}
 
-	// generate corresponding configuration files according to different protocols, and account information is created through a new synchronous coroutine
+func renderNodeConfig(xrayConfigDto dto.XrayConfigDto) ([]byte, error) {
+	var err error
 	if xrayConfigDto.Template == "" {
 		xrayConfigDto.Template = `{
     "log": {
@@ -120,23 +187,20 @@ func initXray(xrayConfigDto dto.XrayConfigDto) error {
 }`
 	}
 	xrayConfig := &bo.XrayConfigBo{}
-	// map json strings to template objects
 	if err = json.Unmarshal([]byte(xrayConfigDto.Template), xrayConfig); err != nil {
 		logrus.Errorf("xray template config deserialization err: %v", err)
-		return err
+		return nil, err
 	}
 
-	// set the streamSettings field
 	streamSettingsStr := []byte("{}")
 	if xrayConfigDto.StreamSettings != "" {
 		streamSettings := &bo.StreamSettings{}
 		if err = json.Unmarshal([]byte(xrayConfigDto.StreamSettings), streamSettings); err != nil {
 			logrus.Errorf("xray StreamSettings deserialization err: %v", err)
-			return err
+			return nil, err
 		}
 
 		if streamSettings.Security != "none" {
-			// set cert
 			certConfig := core.Config.CertConfig
 			var certificates []bo.Certificate
 			certificate := bo.Certificate{
@@ -154,11 +218,10 @@ func initXray(xrayConfigDto dto.XrayConfigDto) error {
 		streamSettingsStr, err = json.MarshalIndent(streamSettings, "", "    ")
 		if err != nil {
 			logrus.Errorf("xray StreamSettings serialization err: %v", err)
-			return err
+			return nil, err
 		}
 	}
 
-	// add inbound protocol
 	xrayConfig.Inbounds = append(xrayConfig.Inbounds, bo.InboundBo{
 		Listen:   "127.0.0.1",
 		Port:     xrayConfigDto.ApiPort,
@@ -180,14 +243,9 @@ func initXray(xrayConfigDto dto.XrayConfigDto) error {
 	configContentByte, err := json.MarshalIndent(xrayConfig, "", "    ")
 	if err != nil {
 		logrus.Errorf("xray template config deserialization err: %v", err)
-		return err
+		return nil, err
 	}
-	_, err = file.Write(configContentByte)
-	if err != nil {
-		logrus.Errorf("xray file config.json write err: %v", err)
-		return err
-	}
-	return nil
+	return append(configContentByte, '\n'), nil
 }
 
 func InitXrayBinFile() error {

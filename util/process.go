@@ -3,11 +3,11 @@ package util
 import (
 	"errors"
 	"fmt"
-	"github.com/sirupsen/logrus"
-	"io/ioutil"
+	"os"
 	"regexp"
 	"strconv"
-	"strings"
+
+	"github.com/sirupsen/logrus"
 	"trojan-panel-core/model/constant"
 )
 
@@ -89,14 +89,30 @@ func GetConfigFilePath(binaryType int, apiPort uint) (string, error) {
 	return fmt.Sprintf("%s/%s", configPath, configFileName), nil
 }
 
+var xrayNodeConfigRe = regexp.MustCompile(`^config-([1-9][0-9]*)-([A-Za-z0-9_-]+)\.json$`)
+
+// ParseXrayNodeConfigFile reports the api port and protocol encoded in a
+// per-node Xray file name. config-4430-vless.json is port 4430, not port 443.
+func ParseXrayNodeConfigFile(name string) (apiPort uint, protocol string, ok bool) {
+	match := xrayNodeConfigRe.FindStringSubmatch(name)
+	if match == nil {
+		return 0, "", false
+	}
+	port, err := strconv.ParseUint(match[1], 10, 64)
+	if err != nil || port == 0 {
+		return 0, "", false
+	}
+	return uint(port), match[2], true
+}
+
 func GetXrayConfigFileNameByApiPort(apiPort uint) (string, error) {
-	fileNamePrefix := fmt.Sprintf("config-%d", apiPort)
-	dir, err := ioutil.ReadDir(constant.XrayPath)
+	dir, err := os.ReadDir(constant.XrayPath)
 	if err != nil {
 		return "", err
 	}
 	for _, fi := range dir {
-		if strings.HasPrefix(fi.Name(), fileNamePrefix) {
+		port, _, ok := ParseXrayNodeConfigFile(fi.Name())
+		if ok && port == apiPort {
 			return fi.Name(), nil
 		}
 	}
@@ -104,17 +120,19 @@ func GetXrayConfigFileNameByApiPort(apiPort uint) (string, error) {
 }
 
 func GetXrayProtocolByApiPort(apiPort uint) (string, error) {
-	xrayConfigFileName, err := GetXrayConfigFileNameByApiPort(apiPort)
+	name, err := GetXrayConfigFileNameByApiPort(apiPort)
 	if err != nil {
 		return "", err
 	}
-	start := strings.LastIndex(xrayConfigFileName, "-") + 1
-	end := strings.LastIndex(xrayConfigFileName, ".")
-	return xrayConfigFileName[start:end], nil
+	_, protocol, ok := ParseXrayNodeConfigFile(name)
+	if !ok {
+		return "", errors.New(constant.ConfigFileNotExist)
+	}
+	return protocol, nil
 }
 
 func GetConfigApiPorts(dirPth string) ([]uint, error) {
-	dir, err := ioutil.ReadDir(dirPth)
+	dir, err := os.ReadDir(dirPth)
 	if err != nil {
 		return nil, err
 	}

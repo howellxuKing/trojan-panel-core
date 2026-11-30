@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"trojan-panel-core/model/constant"
 	"trojan-panel-core/util"
 )
@@ -34,6 +35,10 @@ var (
 )
 
 func init() {
+	// go test passes -test.* flags. Parsing them here exits before any test runs.
+	if runningAsGoTest() {
+		return
+	}
 	flag.StringVar(&host, "host", "localhost", "database address")
 	flag.StringVar(&user, "user", "root", "database username")
 	flag.StringVar(&password, "password", "123456", "database password")
@@ -139,6 +144,15 @@ port=%s
 		}
 		defer file.Close()
 	}
+}
+
+func runningAsGoTest() bool {
+	for _, arg := range os.Args {
+		if strings.HasPrefix(arg, "-test.") {
+			return true
+		}
+	}
+	return false
 }
 
 func usage() {

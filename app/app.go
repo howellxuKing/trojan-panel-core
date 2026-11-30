@@ -2,10 +2,10 @@ package app
 
 import (
 	"errors"
+	"sync"
+
 	trojangoservice "github.com/p4gefau1t/trojan-go/api/service"
 	"github.com/sirupsen/logrus"
-	"regexp"
-	"sync"
 	"trojan-panel-core/app/hysteria"
 	"trojan-panel-core/app/hysteria2"
 	"trojan-panel-core/app/naiveproxy"
@@ -18,15 +18,15 @@ import (
 	"trojan-panel-core/model/bo"
 	"trojan-panel-core/model/constant"
 	"trojan-panel-core/model/dto"
-	"trojan-panel-core/model/vo"
 	"trojan-panel-core/service"
 	"trojan-panel-core/util"
 )
 
-var userLinkRegex = regexp.MustCompile("user>>>([^>]+)>>>traffic>>>(downlink|uplink)")
-
 func InitApp() {
 	InitBinFile()
+	xray.SetReadyHook(func() {
+		go syncXrayAccounts()
+	})
 	if err := xray.InitXrayApp(); err != nil {
 		logrus.Errorf("xray app init err: %s", err.Error())
 	}
@@ -231,87 +231,9 @@ func CronHandlerUser() {
 	}
 
 	accountBoLists := util.SplitArr(accountBos, 50)
+	go syncXrayAccounts()
 
 	for _, accountBoList := range accountBoLists {
-		// xray
-		go func(accountBos []bo.AccountBo) {
-			xrayInstance := process.NewXrayProcess()
-			xrayCmdMap := xrayInstance.GetCmdMap()
-			xrayCmdMap.Range(func(apiPort, cmd any) bool {
-				go func() {
-					xrayApi := xray.NewXrayApi(apiPort.(uint))
-					// account in memory
-					stats, err := xrayApi.QueryStats("", false)
-					if err != nil {
-						return
-					}
-
-					// deleted account
-					var banAccountBos []bo.AccountBo
-					for _, stat := range stats {
-						submatch := userLinkRegex.FindStringSubmatch(stat.Name)
-						if len(submatch) == 3 {
-							pass := submatch[1]
-							var banFlag = true
-							for _, account := range accountBos {
-								if account.Pass == pass {
-									banFlag = false
-									break
-								}
-							}
-							if banFlag {
-								banAccountBos = append(banAccountBos, bo.AccountBo{
-									Pass: pass,
-								})
-							}
-						}
-					}
-					for _, item := range banAccountBos {
-						if err = xrayApi.DeleteUser(item.Pass); err != nil {
-							logrus.Errorf("xray DeleteUser err: %v", err)
-							continue
-						}
-					}
-
-					// account added
-					var addAccountBos []bo.AccountBo
-					for _, account := range accountBos {
-						var addFlag = true
-						for _, stat := range stats {
-							submatch := userLinkRegex.FindStringSubmatch(stat.Name)
-							if len(submatch) == 3 {
-								pass := submatch[1]
-								if account.Pass == pass {
-									addFlag = false
-									break
-								}
-							}
-						}
-						if addFlag {
-							addAccountBos = append(addAccountBos, bo.AccountBo{
-								Pass: account.Pass,
-							})
-						}
-					}
-					protocol, err := util.GetXrayProtocolByApiPort(apiPort.(uint))
-					if err != nil {
-						logrus.Errorf("xray get protocol err apiPort: %s err: %v", apiPort, err)
-					} else {
-						for _, item := range addAccountBos {
-							if err = xrayApi.AddUser(dto.XrayAddUserDto{
-								Protocol: protocol,
-								Password: item.Pass,
-							}); err != nil {
-								logrus.Errorf("xray AddUser err: %v", err)
-								continue
-							}
-						}
-					}
-				}()
-				return true
-			})
-		}(accountBoList)
-
 		// trojango
 		go func(accountBos []bo.AccountBo) {
 			trojanGoInstance := process.NewTrojanGoInstance()
@@ -454,70 +376,35 @@ func CronHandlerUser() {
 
 // CronHandlerDownloadAndUpload scheduled tasks: update the account's download and upload traffic in the database. Hysteria does not currently support traffic statistics
 func CronHandlerDownloadAndUpload() {
-	// xray
+	// One shared Xray process: read stats once and sum every inbound for an account.
 	go func() {
-		xrayInstance := process.NewXrayProcess()
-		xrayCmdMap := xrayInstance.GetCmdMap()
-		xrayCmdMap.Range(func(apiPort, cmd any) bool {
-			xrayApi := xray.NewXrayApi(apiPort.(uint))
-			stats, err := xrayApi.QueryStats("", true)
-			if err == nil {
-				statLists := util.SplitArr(stats, 50)
-				for _, statList := range statLists {
-					go func(stats []vo.XrayStatsVo) {
-						accountUpdateBos := make([]bo.AccountUpdateBo, 0)
-						for _, stat := range stats {
-							submatch := userLinkRegex.FindStringSubmatch(stat.Name)
-							if len(submatch) == 3 {
-								isDown := submatch[2] == "downlink"
-								var setFlag = false
-								if isDown {
-									for index := range accountUpdateBos {
-										if accountUpdateBos[index].Pass == submatch[1] {
-											accountUpdateBos[index].Download = stat.Value
-											setFlag = true
-											break
-										}
-									}
-									if !setFlag {
-										accountUpdateBo := bo.AccountUpdateBo{}
-										accountUpdateBo.Pass = submatch[1]
-										accountUpdateBo.Download = stat.Value
-										accountUpdateBos = append(accountUpdateBos, accountUpdateBo)
-									}
-								} else {
-									for index := range accountUpdateBos {
-										if accountUpdateBos[index].Pass == submatch[1] {
-											accountUpdateBos[index].Upload = stat.Value
-											setFlag = true
-											break
-										}
-									}
-									if !setFlag {
-										accountUpdateBo := bo.AccountUpdateBo{}
-										accountUpdateBo.Pass = submatch[1]
-										accountUpdateBo.Upload = stat.Value
-										accountUpdateBos = append(accountUpdateBos, accountUpdateBo)
-									}
-								}
-							}
-						}
-						mutex, err := redis.RsLock(constant.LockXrayUpdate)
-						if err != nil {
-							return
-						}
-						for _, account := range accountUpdateBos {
-							if err = dao.UpdateAccountFlowByPassOrHash(&account.Pass, nil, account.Download, account.Upload); err != nil {
-								logrus.Errorf("xray UpdateAccountFlow err apiPort: %d err: %v", apiPort, err)
-								continue
-							}
-						}
-						redis.RsUnLock(mutex)
-					}(statList)
+		if !process.XrayIsRunning() {
+			return
+		}
+		ports := process.XrayInboundPorts()
+		if len(ports) == 0 {
+			return
+		}
+		stats, err := xray.NewXrayApi(ports[0]).QueryStats("", true)
+		if err != nil {
+			return
+		}
+		statLists := util.SplitArr(xray.SumAccountTraffic(stats), 50)
+		for _, statList := range statLists {
+			go func(accounts []bo.AccountUpdateBo) {
+				mutex, err := redis.RsLock(constant.LockXrayUpdate)
+				if err != nil {
+					return
 				}
-			}
-			return true
-		})
+				for _, account := range accounts {
+					if err = dao.UpdateAccountFlowByPassOrHash(&account.Pass, nil, account.Download, account.Upload); err != nil {
+						logrus.Errorf("xray UpdateAccountFlow err: %v", err)
+						continue
+					}
+				}
+				redis.RsUnLock(mutex)
+			}(statList)
+		}
 	}()
 
 	// trojango
@@ -606,21 +493,19 @@ func CronHandlerDownloadAndUpload() {
 	}()
 }
 
+func syncXrayAccounts() {
+	accountBos, err := dao.SelectAccounts()
+	if err != nil {
+		logrus.Errorf("xray sync accounts err: %v", err)
+		return
+	}
+	if err = xray.SyncUsers(accountBos); err != nil {
+		logrus.Errorf("xray sync users err: %v", err)
+	}
+}
+
 func RemoveAccount(password string) error {
-	// xray
-	go func() {
-		xrayInstance := process.NewXrayProcess()
-		xrayCmdMap := xrayInstance.GetCmdMap()
-		xrayCmdMap.Range(func(apiPort, cmd any) bool {
-			go func(password string) {
-				xrayApi := xray.NewXrayApi(apiPort.(uint))
-				if err := xrayApi.DeleteUser(password); err != nil {
-					logrus.Errorf("xray DeleteUser err: %v", err)
-				}
-			}(password)
-			return true
-		})
-	}()
+	go xray.RemoveUser(password)
 
 	// trojango
 	go func() {
