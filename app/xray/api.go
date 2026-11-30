@@ -35,8 +35,9 @@ func NewXrayApi(apiPort uint) *xrayApi {
 	}
 }
 
-func apiClient(apiPort uint) (conn *grpc.ClientConn, ctx context.Context, clo func(), err error) {
-	conn, err = grpc.Dial(fmt.Sprintf("127.0.0.1:%d", apiPort),
+// apiClient dials the shared Xray process. Node api ports are no longer listeners.
+func apiClient() (conn *grpc.ClientConn, ctx context.Context, clo func(), err error) {
+	conn, err = grpc.Dial(fmt.Sprintf("127.0.0.1:%d", constant.XraySharedAPIPort),
 		grpc.WithTransportCredentials(insecure.NewCredentials()))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	clo = func() {
@@ -53,7 +54,7 @@ func apiClient(apiPort uint) (conn *grpc.ClientConn, ctx context.Context, clo fu
 }
 
 func (x *xrayApi) QueryStats(pattern string, reset bool) ([]vo.XrayStatsVo, error) {
-	conn, ctx, clo, err := apiClient(x.apiPort)
+	conn, ctx, clo, err := apiClient()
 	defer clo()
 	if err != nil {
 		return nil, err
@@ -81,7 +82,7 @@ func (x *xrayApi) QueryStats(pattern string, reset bool) ([]vo.XrayStatsVo, erro
 
 // GetBoundStats query inbound/outbound status
 func (x *xrayApi) GetBoundStats(bound string, tag string, link string, reset bool) (*vo.XrayStatsVo, error) {
-	conn, ctx, clo, err := apiClient(x.apiPort)
+	conn, ctx, clo, err := apiClient()
 	defer clo()
 	if err != nil {
 		return nil, err
@@ -107,7 +108,7 @@ func (x *xrayApi) GetBoundStats(bound string, tag string, link string, reset boo
 
 // GetUserStats query account status
 func (x *xrayApi) GetUserStats(email string, link string, reset bool) (*vo.XrayStatsVo, error) {
-	conn, ctx, clo, err := apiClient(x.apiPort)
+	conn, ctx, clo, err := apiClient()
 	defer clo()
 	if err != nil {
 		return nil, err
@@ -133,14 +134,16 @@ func (x *xrayApi) GetUserStats(email string, link string, reset bool) (*vo.XrayS
 
 // AddUser add user
 func (x *xrayApi) AddUser(dto dto.XrayAddUserDto) error {
-	xrayStatsVo, err := x.GetUserStats(dto.Password, "downlink", false)
+	email := UserEmail(x.apiPort, dto.Password)
+	tag := InboundTag(x.apiPort)
+	xrayStatsVo, err := x.GetUserStats(email, "downlink", false)
 	if err != nil {
 		return err
 	}
 	if xrayStatsVo != nil {
 		return nil
 	}
-	conn, ctx, clo, err := apiClient(x.apiPort)
+	conn, ctx, clo, err := apiClient()
 	defer clo()
 	if err != nil {
 		return nil
@@ -171,11 +174,11 @@ func (x *xrayApi) AddUser(dto dto.XrayAddUserDto) error {
 		}
 
 		_, err = handlerServiceClient.AlterInbound(ctx, &command.AlterInboundRequest{
-			Tag: "user",
+			Tag: tag,
 			Operation: serial.ToTypedMessage(
 				&command.AddUserOperation{
 					User: &protocol.User{
-						Email: dto.Password,
+						Email: email,
 						Level: 0,
 						Account: serial.ToTypedMessage(&shadowsocks.Account{
 							Password:   dto.Password,
@@ -186,11 +189,11 @@ func (x *xrayApi) AddUser(dto dto.XrayAddUserDto) error {
 		})
 	case constant.ProtocolTrojan:
 		_, err = handlerServiceClient.AlterInbound(ctx, &command.AlterInboundRequest{
-			Tag: "user",
+			Tag: tag,
 			Operation: serial.ToTypedMessage(
 				&command.AddUserOperation{
 					User: &protocol.User{
-						Email: dto.Password,
+						Email: email,
 						Level: 0,
 						Account: serial.ToTypedMessage(&trojan.Account{
 							Password: dto.Password,
@@ -201,11 +204,11 @@ func (x *xrayApi) AddUser(dto dto.XrayAddUserDto) error {
 		})
 	case constant.ProtocolVless:
 		_, err = handlerServiceClient.AlterInbound(ctx, &command.AlterInboundRequest{
-			Tag: "user",
+			Tag: tag,
 			Operation: serial.ToTypedMessage(
 				&command.AddUserOperation{
 					User: &protocol.User{
-						Email: dto.Password,
+						Email: email,
 						Level: 0,
 						Account: serial.ToTypedMessage(&vless.Account{
 							Id:         util.GenerateUUID(dto.Password),
@@ -217,11 +220,11 @@ func (x *xrayApi) AddUser(dto dto.XrayAddUserDto) error {
 		})
 	case constant.ProtocolVmess:
 		_, err = handlerServiceClient.AlterInbound(ctx, &command.AlterInboundRequest{
-			Tag: "user",
+			Tag: tag,
 			Operation: serial.ToTypedMessage(
 				&command.AddUserOperation{
 					User: &protocol.User{
-						Email: dto.Password,
+						Email: email,
 						Level: 0,
 						Account: serial.ToTypedMessage(&vmess.Account{
 							Id:      util.GenerateUUID(dto.Password),
@@ -243,7 +246,7 @@ func (x *xrayApi) AddUser(dto dto.XrayAddUserDto) error {
 
 // RemoveInboundHandler delete inbound
 func (x *xrayApi) RemoveInboundHandler(tag string) error {
-	conn, ctx, clo, err := apiClient(x.apiPort)
+	conn, ctx, clo, err := apiClient()
 	defer clo()
 	if err != nil {
 		return nil
@@ -260,7 +263,8 @@ func (x *xrayApi) RemoveInboundHandler(tag string) error {
 }
 
 // DeleteUser delete user
-func (x *xrayApi) DeleteUser(email string) error {
+func (x *xrayApi) DeleteUser(password string) error {
+	email := UserEmail(x.apiPort, password)
 	xrayStatsVo, err := x.GetUserStats(email, "downlink", false)
 	if err != nil {
 		return err
@@ -268,14 +272,14 @@ func (x *xrayApi) DeleteUser(email string) error {
 	if xrayStatsVo == nil {
 		return nil
 	}
-	conn, ctx, clo, err := apiClient(x.apiPort)
+	conn, ctx, clo, err := apiClient()
 	defer clo()
 	if err != nil {
 		return nil
 	}
 	hsClient := command.NewHandlerServiceClient(conn)
 	_, err = hsClient.AlterInbound(ctx, &command.AlterInboundRequest{
-		Tag:       "user",
+		Tag:       InboundTag(x.apiPort),
 		Operation: serial.ToTypedMessage(&command.RemoveUserOperation{Email: email}),
 	})
 	if err != nil {
@@ -290,7 +294,7 @@ func (x *xrayApi) DeleteUser(email string) error {
 
 // GetSysStats get running status
 func (x *xrayApi) GetSysStats() (stats *statsService.SysStatsResponse, err error) {
-	conn, ctx, clo, err := apiClient(x.apiPort)
+	conn, ctx, clo, err := apiClient()
 	defer clo()
 	if err != nil {
 		return nil, err
