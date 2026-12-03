@@ -27,6 +27,10 @@ func InitApp() {
 	xray.SetReadyHook(func() {
 		go syncXrayAccounts()
 	})
+	// Trojan-Go and NaiveProxy keep accounts in process memory. Push them again
+	// whenever a supervised process comes up, including after a crash restart.
+	process.SetNodeReadyHook(constant.TrojanGo, syncTrojanGoReady)
+	process.SetNodeReadyHook(constant.NaiveProxy, syncNaiveProxyReady)
 	if err := xray.InitXrayApp(); err != nil {
 		logrus.Errorf("xray app init err: %s", err.Error())
 	}
@@ -239,65 +243,10 @@ func CronHandlerUser() {
 			trojanGoInstance := process.NewTrojanGoInstance()
 			trojanGoCmdMap := trojanGoInstance.GetCmdMap()
 			trojanGoCmdMap.Range(func(apiPort, cmd any) bool {
-				go func() {
-					trojanGoApi := trojango.NewTrojanGoApi(apiPort.(uint))
-					users, err := trojanGoApi.ListUsers()
-					if err != nil {
-						return
-					}
-
-					// deleted account
-					var banAccountBos []bo.AccountBo
-					for _, user := range users {
-						hash := user.GetUser().GetHash()
-						var banFlag = true
-						for _, account := range accountBos {
-							if account.Hash == hash {
-								banFlag = false
-								break
-							}
-						}
-						if banFlag {
-							banAccountBos = append(banAccountBos, bo.AccountBo{
-								Hash: hash,
-							})
-						}
-					}
-					for _, item := range banAccountBos {
-						// call api to delete user
-						if err = trojanGoApi.DeleteUser(item.Hash); err != nil {
-							logrus.Errorf("trojango DeleteUser err: %v", err)
-							continue
-						}
-					}
-
-					// account added
-					var addAccountBos []bo.AccountBo
-					for _, account := range accountBos {
-						var addFlag = true
-						for _, user := range users {
-							hash := user.GetUser().GetHash()
-							if account.Hash == hash {
-								addFlag = false
-								break
-							}
-						}
-						if addFlag {
-							addAccountBos = append(addAccountBos, bo.AccountBo{
-								Hash: account.Hash,
-							})
-						}
-					}
-					for _, item := range addAccountBos {
-						// call api to add user
-						if err = trojanGoApi.AddUser(dto.TrojanGoAddUserDto{
-							Hash: item.Hash,
-						}); err != nil {
-							logrus.Errorf("trojango AddUser err: %v", err)
-							continue
-						}
-					}
-				}()
+				port := apiPort.(uint)
+				go func(accounts []bo.AccountBo) {
+					_ = reconcileTrojanGo(port, accounts)
+				}(accountBos)
 				return true
 			})
 		}(accountBoList)
@@ -307,67 +256,10 @@ func CronHandlerUser() {
 			naiveProxyInstance := process.NewNaiveProxyInstance()
 			naiveProxyCmdMap := naiveProxyInstance.GetCmdMap()
 			naiveProxyCmdMap.Range(func(apiPort, cmd any) bool {
-				go func() {
-					naiveProxyApi := naiveproxy.NewNaiveProxyApi(apiPort.(uint))
-					users, err := naiveProxyApi.ListUsers()
-					if err != nil {
-						return
-					}
-
-					// deleted account
-					var banAccountBos []bo.AccountBo
-					for _, user := range *users {
-						pass := user.AuthPassDeprecated
-						var banFlag = true
-						for _, account := range accountBos {
-							if account.Pass == pass {
-								banFlag = false
-								break
-							}
-						}
-						if banFlag {
-							banAccountBos = append(banAccountBos, bo.AccountBo{
-								Pass: pass,
-							})
-						}
-					}
-					for _, item := range banAccountBos {
-						// call api to delete user
-						if err = naiveProxyApi.DeleteUser(item.Pass); err != nil {
-							logrus.Errorf("naiveproxy DeleteUser err: %v", err)
-							continue
-						}
-					}
-
-					// account added
-					var addAccountBos []bo.AccountBo
-					for _, account := range accountBos {
-						var addFlag = true
-						for _, user := range *users {
-							pass := user.AuthPassDeprecated
-							if account.Pass == pass {
-								addFlag = false
-								break
-							}
-						}
-						if addFlag {
-							addAccountBos = append(addAccountBos, bo.AccountBo{
-								Username: account.Username,
-								Pass:     account.Pass,
-							})
-						}
-					}
-					for _, item := range addAccountBos {
-						// call api to add user
-						if err = naiveProxyApi.AddUser(dto.NaiveProxyAddUserDto{
-							Username: item.Username,
-							Pass:     item.Pass,
-						}); err != nil {
-							logrus.Errorf("naiveproxy AddUser err: %v", err)
-							continue
-						}
-					}
-				}()
+				port := apiPort.(uint)
+				go func(accounts []bo.AccountBo) {
+					_ = reconcileNaiveProxy(port, accounts)
+				}(accountBos)
 				return true
 			})
 		}(accountBoList)
