@@ -14,17 +14,7 @@ import (
 )
 
 func InitTrojanGoApp() error {
-	apiPorts, err := util.GetConfigApiPorts(constant.TrojanGoPath)
-	if err != nil {
-		return err
-	}
-	trojanGoInstance := process.NewTrojanGoInstance()
-	for _, apiPort := range apiPorts {
-		if err = trojanGoInstance.StartTrojanGo(apiPort); err != nil {
-			return err
-		}
-	}
-	return nil
+	return process.StartConfiguredNodes(constant.TrojanGo)
 }
 
 func StartTrojanGo(trojanGoConfigDto dto.TrojanGoConfigDto) error {
@@ -33,6 +23,11 @@ func StartTrojanGo(trojanGoConfigDto dto.TrojanGoConfigDto) error {
 		return err
 	}
 	if err = process.NewTrojanGoInstance().StartTrojanGo(trojanGoConfigDto.ApiPort); err != nil {
+		// The config was just written for this request. A process that does not
+		// stay up must not keep retrying a node the caller rejected.
+		if stopErr := process.NewTrojanGoInstance().Stop(trojanGoConfigDto.ApiPort, true); stopErr != nil {
+			logrus.Errorf("trojan-go rollback err: %v", stopErr)
+		}
 		return err
 	}
 	return nil

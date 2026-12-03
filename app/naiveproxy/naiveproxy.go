@@ -14,17 +14,7 @@ import (
 )
 
 func InitNaiveProxyApp() error {
-	apiPorts, err := util.GetConfigApiPorts(constant.NaiveProxyPath)
-	if err != nil {
-		return err
-	}
-	naiveProxyInstance := process.NewNaiveProxyInstance()
-	for _, apiPort := range apiPorts {
-		if err = naiveProxyInstance.StartNaiveProxy(apiPort); err != nil {
-			return err
-		}
-	}
-	return nil
+	return process.StartConfiguredNodes(constant.NaiveProxy)
 }
 
 func StartNaiveProxy(naiveProxyConfigDto dto.NaiveProxyConfigDto) error {
@@ -33,6 +23,9 @@ func StartNaiveProxy(naiveProxyConfigDto dto.NaiveProxyConfigDto) error {
 		return err
 	}
 	if err = process.NewNaiveProxyInstance().StartNaiveProxy(naiveProxyConfigDto.ApiPort); err != nil {
+		if stopErr := process.NewNaiveProxyInstance().Stop(naiveProxyConfigDto.ApiPort, true); stopErr != nil {
+			logrus.Errorf("naiveproxy rollback err: %v", stopErr)
+		}
 		return err
 	}
 	return nil

@@ -16,20 +16,7 @@ import (
 )
 
 func InitHysteria2App() error {
-	apiPorts, err := util.GetConfigApiPorts(constant.Hysteria2Path)
-	if err != nil {
-		return err
-	}
-	hysteria2Process := process.NewHysteria2Instance()
-	for _, apiPort := range apiPorts {
-		if err != nil {
-			return err
-		}
-		if err = hysteria2Process.StartHysteria2(apiPort); err != nil {
-			return err
-		}
-	}
-	return nil
+	return process.StartConfiguredNodes(constant.Hysteria2)
 }
 
 func StartHysteria2(hysteria2ConfigDto dto.Hysteria2ConfigDto) error {
@@ -38,6 +25,9 @@ func StartHysteria2(hysteria2ConfigDto dto.Hysteria2ConfigDto) error {
 		return err
 	}
 	if err = process.NewHysteria2Instance().StartHysteria2(hysteria2ConfigDto.ApiPort); err != nil {
+		if stopErr := process.NewHysteria2Instance().Stop(hysteria2ConfigDto.ApiPort, true); stopErr != nil {
+			logrus.Errorf("hysteria2 rollback err: %v", stopErr)
+		}
 		return err
 	}
 	return nil
